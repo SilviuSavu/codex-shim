@@ -185,11 +185,26 @@ def test_responses_to_chat_preserves_reasoning_and_effort_for_deepseek():
     out = responses_to_chat(body, "deepseek-reasoner")
 
     assert out["reasoning_effort"] == "high"
+    assert out["thinking"] == {"type": "enabled"}
     assert out["messages"] == [
         {"role": "assistant", "content": "prior answer", "reasoning_content": "prior thought"},
         {"role": "system", "content": "rules"},
         {"role": "user", "content": "next"},
     ]
+
+
+def test_responses_to_chat_no_thinking_without_reasoning_effort():
+    body = {
+        "model": "slug",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        ],
+    }
+
+    out = responses_to_chat(body, "deepseek-v4-flash")
+
+    assert "thinking" not in out
+    assert "reasoning_effort" not in out
 
 
 def test_responses_to_chat_sanitizes_and_merges_strict_provider_messages():

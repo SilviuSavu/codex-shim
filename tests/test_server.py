@@ -12,6 +12,7 @@ from codex_shim.server import (
     ResponsesStreamState,
     ShimServer,
     _current_managed_model,
+    _join_url,
     _picker_html,
     _rewrite_response_model,
     _sanitize_chatgpt_passthrough_body,
@@ -35,6 +36,12 @@ def auth_missing(monkeypatch, tmp_path):
     missing = tmp_path / "missing-auth.json"
     monkeypatch.setattr("codex_shim.settings.DEFAULT_CODEX_AUTH", missing)
     monkeypatch.setattr("codex_shim.server.DEFAULT_CODEX_AUTH", missing)
+
+
+def test_join_url_preserves_non_v1_versioned_api_roots():
+    assert _join_url("https://api.z.ai/api/coding/paas/v4", "/chat/completions") == "https://api.z.ai/api/coding/paas/v4/chat/completions"
+    assert _join_url("https://api.example.com/v1", "/chat/completions") == "https://api.example.com/v1/chat/completions"
+    assert _join_url("https://api.example.com", "/chat/completions") == "https://api.example.com/v1/chat/completions"
 
 
 def test_sanitize_chatgpt_passthrough_body_drops_shim_reasoning():

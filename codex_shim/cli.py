@@ -80,16 +80,16 @@ MODEL_PICKER_APPLIED = re.compile(
     r"(?:let )?\w+=!1[,;][^\n]{0,300}\.forEach"
 )
 
+# Patch the recent-thread sidebar query so shim/custom-provider threads are not
+# filtered out. Codex Desktop has shipped this code both as an inline
+# sendRequest object and as a temporary object variable; patch the stable
+# object fragment instead of the whole minified function.
 SIDEBAR_RECENT_THREADS_NEEDLE = re.compile(
-    r"listRecentThreads\(\{cursor:e,limit:t(?:,useStateDbOnly:\w+(?:=!\d)?)?\}\)\{return this\.params\.requestClient\.sendRequest\(`thread/list`,"
-    r"\{limit:t,cursor:e,sortKey:this\.recentConversationSortKey,modelProviders:null,archived:!1,sourceKinds:(\w+)(?:,useStateDbOnly:\w+)?\}\)\}"
+    r"modelProviders:null,archived:!1,sourceKinds:(\w+)"
 )
-SIDEBAR_RECENT_THREADS_REPLACEMENT = (
-    r"listRecentThreads({cursor:e,limit:t}){return this.params.requestClient.sendRequest(`thread/list`,"
-    r"{limit:t,cursor:e,sortKey:this.recentConversationSortKey,modelProviders:[],archived:!1,sourceKinds:\1})}"
-)
+SIDEBAR_RECENT_THREADS_REPLACEMENT = r"modelProviders:[],archived:!1,sourceKinds:\1"
 SIDEBAR_RECENT_THREADS_APPLIED = re.compile(
-    r"\.recentConversationSortKey,modelProviders:\[\],archived:!1,sourceKinds:\w+"
+    r"modelProviders:\[\],archived:!1,sourceKinds:\w+"
 )
 
 
@@ -788,8 +788,6 @@ def patch_codex_app() -> int:
     _quit_codex_app()
     workdir = RUNTIME_DIR / "app-asar-work-user"
     if workdir.exists():
-        import shutil
-
         shutil.rmtree(workdir)
     workdir.mkdir(parents=True)
 
@@ -801,6 +799,9 @@ def patch_codex_app() -> int:
         subprocess.run(["npx", "--yes", "asar", "pack", str(workdir), str(app_asar)], check=True)
         _update_app_asar_integrity(app_asar, info_plist)
         _resign_codex_app(codex_app)
+    # Clean up extracted workdir to prevent stale files on next run.
+    if workdir.exists():
+        shutil.rmtree(workdir)
     return 0
 
 
@@ -883,20 +884,49 @@ def _patch_codex_desktop_bundles(workdir: Path) -> bool | None:
     ]
     changed = False
     for label, globs, needle, replacement, applied in patches:
-        bundle_file = _find_js_bundle(workdir, globs, needle, applied)
-        if bundle_file is None:
+        bundle_files = _find_js_bundles(workdir, globs, needle, applied)
+        if not bundle_files:
             print(f"Could not find the expected {label} in Codex Desktop.", file=sys.stderr)
             return None
-        result = _replace_once(bundle_file, needle, replacement, applied)
-        if result is None:
-            print(f"Could not patch the expected {label} in Codex Desktop.", file=sys.stderr)
-            return None
-        if result:
-            changed = True
-            print(f"Patched Codex Desktop {label}.")
-        else:
+        patched_count = 0
+        already_count = 0
+        for bundle_file in bundle_files:
+            result = _replace_once(bundle_file, needle, replacement, applied)
+            if result is None:
+                print(f"Could not patch the expected {label} in Codex Desktop.", file=sys.stderr)
+                return None
+            if result:
+                patched_count += 1
+                changed = True
+            else:
+                already_count += 1
+        if patched_count:
+            suffix = f" ({patched_count} bundle{'s' if patched_count != 1 else ''})"
+            print(f"Patched Codex Desktop {label}{suffix}.")
+        elif already_count:
             print(f"Codex Desktop {label} patch is already applied.")
     return changed
+
+
+def _find_js_bundles(
+    workdir: Path,
+    globs: list[str],
+    needle: re.Pattern[str],
+    applied: re.Pattern[str],
+) -> list[Path]:
+    assets_dir = workdir / "webview" / "assets"
+    if not assets_dir.exists():
+        return []
+    candidates: list[Path] = []
+    for pattern in globs:
+        candidates.extend(p for p in sorted(assets_dir.glob(pattern)) if p not in candidates)
+    matches: list[Path] = []
+    for path in candidates:
+        text = _read_text_lossy(path)
+        if needle.search(text) or applied.search(text):
+            matches.append(path)
+    return matches
+
 
 
 def _find_js_bundle(
@@ -905,18 +935,8 @@ def _find_js_bundle(
     needle: re.Pattern[str],
     applied: re.Pattern[str],
 ) -> Path | None:
-    assets_dir = workdir / "webview" / "assets"
-    if not assets_dir.exists():
-        return None
-    candidates: list[Path] = []
-    for pattern in globs:
-        candidates.extend(p for p in sorted(assets_dir.glob(pattern)) if p not in candidates)
-    for path in candidates:
-        text = _read_text_lossy(path)
-        if needle.search(text) or applied.search(text):
-            return path
-    return None
-
+    bundles = _find_js_bundles(workdir, globs, needle, applied)
+    return bundles[0] if bundles else None
 
 def _replace_once(
     path: Path,
@@ -944,7 +964,11 @@ def _read_text_lossy(path: Path) -> str:
 
 
 def patched_codex_app_bundle() -> Path | None:
-    for codex_app in (USER_CODEX_APP, SYSTEM_CODEX_APP):
+    # Prefer the canonical system install. A stale per-user copy can exist from
+    # earlier patch attempts and macOS may refuse to launch it; returning it here
+    # makes `codex-shim app` fail even though /Applications/Codex.app is patched
+    # and healthy.
+    for codex_app in (SYSTEM_CODEX_APP, USER_CODEX_APP):
         app_asar = codex_app / "Contents/Resources/app.asar"
         if app_asar.exists() and _app_asar_is_patched(app_asar):
             return codex_app
@@ -988,14 +1012,16 @@ def _app_asar_is_patched(app_asar: Path) -> bool:
 
 
 def _resign_codex_app(codex_app: Path = SYSTEM_CODEX_APP) -> None:
-    # Electron validates app.asar through the bundle signature metadata at
-    # startup. Re-sign after patching so the modified archive does not trip the
-    # asar integrity check.
+    # Electron validates app.asar via ElectronAsarIntegrity in Info.plist,
+    # which _update_app_asar_integrity() already updates. Re-signing ad-hoc
+    # can destroy OpenAI's Developer ID signature and cause macOS Gatekeeper
+    # to reject the app. Instead, clear extended attributes/notarization
+    # metadata for the app bundle we actually patched.
     subprocess.run(
-        ["codesign", "--force", "--deep", "--sign", "-", str(codex_app)],
-        check=True,
+        ["xattr", "-cr", str(codex_app)],
+        check=False,
     )
-    print(f"Re-signed {codex_app} after patch.")
+    print(f"Cleared extended attributes on {codex_app} after patch.")
 
 
 def _foreground_codex_app() -> None:

@@ -571,6 +571,42 @@ def test_desktop_bundle_patch_handles_extracted_filter_helper(tmp_path):
     assert cli._patch_codex_desktop_bundles(tmp_path) is False
 
 
+def test_desktop_bundle_patch_patches_multiple_model_picker_bundles(tmp_path):
+    assets = tmp_path / "webview" / "assets"
+    assets.mkdir(parents=True)
+    first = assets / "aaa-models-and-reasoning-efforts-test.js"
+    second = assets / "zzz-onboarding-test.js"
+    sidebar = assets / "app-server-manager-signals-test.js"
+    first.write_text(_make_new_picker_bundle(vars_s="s"))
+    second.write_text(_make_new_picker_bundle(vars_s="l"))
+    sidebar.write_text(_make_sidebar_bundle())
+
+    assert cli._patch_codex_desktop_bundles(tmp_path) is True
+    assert "s=!1;" in first.read_text()
+    assert "l=!1;" in second.read_text()
+    assert "amazonBedrock" not in first.read_text()
+    assert "amazonBedrock" not in second.read_text()
+
+
+def test_desktop_bundle_patch_handles_object_variable_recent_threads(tmp_path):
+    assets = tmp_path / "webview" / "assets"
+    assets.mkdir(parents=True)
+    model_bundle = assets / "models-and-reasoning-efforts-test.js"
+    sidebar_bundle = assets / "app-server-manager-signals-test.js"
+    model_bundle.write_text(_make_new_picker_bundle())
+    sidebar_bundle.write_text(
+        "prefix async listRecentThreads({cursor:e,limit:t,useStateDbOnly:n=!1})"
+        "{let r={limit:t,cursor:e,sortKey:this.params.requestClient"
+        ".getCompatibleThreadSortKey(this.recentConversationSortKey),"
+        "modelProviders:null,archived:!1,sourceKinds:Ae,useStateDbOnly:n};"
+        "return this.params.requestClient.sendRequest(`thread/list`,r)} suffix"
+    )
+
+    assert cli._patch_codex_desktop_bundles(tmp_path) is True
+    assert "modelProviders:[],archived:!1,sourceKinds:Ae" in sidebar_bundle.read_text()
+    assert cli._patch_codex_desktop_bundles(tmp_path) is False
+
+
 def test_desktop_bundle_patch_fails_when_sidebar_needle_is_missing(tmp_path):
     assets = tmp_path / "webview" / "assets"
     assets.mkdir(parents=True)
@@ -578,6 +614,20 @@ def test_desktop_bundle_patch_fails_when_sidebar_needle_is_missing(tmp_path):
     (assets / "app-server-manager-signals-test.js").write_text("different build")
 
     assert cli._patch_codex_desktop_bundles(tmp_path) is None
+
+
+def test_patched_codex_app_bundle_prefers_system_install(monkeypatch, tmp_path):
+    system = tmp_path / "Applications" / "Codex.app"
+    user = tmp_path / "Home" / "Applications" / "Codex.app"
+    for app in (system, user):
+        resources = app / "Contents" / "Resources"
+        resources.mkdir(parents=True)
+        (resources / "app.asar").write_text("patched")
+    monkeypatch.setattr(cli, "SYSTEM_CODEX_APP", system)
+    monkeypatch.setattr(cli, "USER_CODEX_APP", user)
+    monkeypatch.setattr(cli, "_app_asar_is_patched", lambda path: True)
+
+    assert cli.patched_codex_app_bundle() == system
 
 
 def test_update_app_asar_integrity_uses_asar_json_header_hash(tmp_path):
