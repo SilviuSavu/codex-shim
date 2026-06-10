@@ -1107,7 +1107,10 @@ def _decode_thinking_payload(encoded: str) -> dict[str, Any] | None:
 
 def _join_url(base_url: str, endpoint: str) -> str:
     base = base_url.rstrip("/")
-    if base.endswith("/v1"):
+    # Some OpenAI-compatible providers expose versioned roots other than /v1
+    # (for example Z.AI's coding endpoint is configured as .../v4). Treat any
+    # trailing /vN API root as complete instead of blindly appending /v1.
+    if re.search(r"/v\d+(?:\.\d+)?$", base):
         return base + endpoint
     if endpoint == "/messages":
         return base + "/v1/messages"

@@ -284,11 +284,18 @@ def test_desktop_bundle_patch_applies_model_picker_and_sidebar(tmp_path):
     model_bundle = assets / "model-queries-test.js"
     sidebar_bundle = assets / "app-server-manager-signals-test.js"
     model_bundle.write_text(f"before {cli.MODEL_PICKER_NEEDLE} after")
-    sidebar_bundle.write_text(f"before {cli.SIDEBAR_RECENT_THREADS_NEEDLE} after")
+    sidebar_bundle.write_text(
+        "before "
+        "listRecentThreads({cursor:e,limit:t,useStateDbOnly:n=!1})"
+        "{return this.params.requestClient.sendRequest(`thread/list`,"
+        "{limit:t,cursor:e,sortKey:this.recentConversationSortKey,"
+        "modelProviders:null,archived:!1,sourceKinds:Ue,useStateDbOnly:n})}"
+        " after"
+    )
 
     assert cli._patch_codex_desktop_bundles(tmp_path) is True
     assert cli.MODEL_PICKER_REPLACEMENT in model_bundle.read_text()
-    assert cli.SIDEBAR_RECENT_THREADS_REPLACEMENT in sidebar_bundle.read_text()
+    assert "modelProviders:[]" in sidebar_bundle.read_text()
     assert cli._patch_codex_desktop_bundles(tmp_path) is False
 
 

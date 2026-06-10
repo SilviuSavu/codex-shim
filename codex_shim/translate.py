@@ -58,6 +58,10 @@ def responses_to_chat(body: dict[str, Any], upstream_model: str) -> dict[str, An
     _copy_if_present(body, chat, "parallel_tool_calls")
     _copy_if_present(body, chat, "reasoning_effort")
 
+    # DeepSeek-style thinking toggle: activate reasoning when reasoning_effort is present.
+    if "reasoning_effort" in chat and "thinking" not in chat:
+        chat["thinking"] = {"type": "enabled"}
+
     tools = _responses_tools_to_chat_tools(body.get("tools"))
     if tools:
         chat["tools"] = tools

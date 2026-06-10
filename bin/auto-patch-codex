@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+sleep 5
+exec /Users/silviu/codex-shim/.venv/bin/codex-shim patch-app >> /Users/silviu/codex-shim/.codex-shim/auto-patch.log 2>&1

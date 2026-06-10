@@ -11,6 +11,8 @@ import time
 import hashlib
 import json
 import plistlib
+import re
+import shutil
 import struct
 from urllib.request import urlopen
 
@@ -44,15 +46,36 @@ PREVIOUS_TOP_LEVEL_PREFIX = "# codex-shim previous-top-level = "
 MANAGED_TOP_LEVEL_KEYS = {"model", "model_provider", "model_catalog_json"}
 APP_ASAR_BACKUP_NAME = "app.asar.before-codex-shim-model-picker-patch"
 INFO_PLIST_BACKUP_NAME = "Info.plist.before-codex-shim-model-picker-patch"
-MODEL_PICKER_NEEDLE = "let u=c.useHiddenModels&&o!==`amazonBedrock`,d;"
-MODEL_PICKER_REPLACEMENT = "let u=!1,d;"
-SIDEBAR_RECENT_THREADS_NEEDLE = (
-    "listRecentThreads({cursor:e,limit:t}){return this.params.requestClient.sendRequest(`thread/list`,"
-    "{limit:t,cursor:e,sortKey:this.recentConversationSortKey,modelProviders:null,archived:!1,sourceKinds:ke})}"
+# The filter function that gates custom models lives in the models-and-reasoning-efforts bundle.
+# Two needle generations are checked; the first to match wins.
+#
+# Build 26.519.x (0.133.0-alpha.1) – old variable layout:
+MODEL_PICKER_NEEDLE_OLD = "useHiddenModels:i}){let a=[],o=null,s=i&&e!==`amazonBedrock`;"
+MODEL_PICKER_REPLACEMENT_OLD = "useHiddenModels:i}){let a=[],o=null,s=!1;"
+#
+# Build 26.602.x (0.137.0-alpha.4) – new layout, same semantic change:
+MODEL_PICKER_NEEDLE = "s=i&&e!==`amazonBedrock`"
+MODEL_PICKER_REPLACEMENT = "s=!1"
+# Minified variable name after sourceKinds: changes between builds, so use a regex.
+SIDEBAR_RECENT_THREADS_NEEDLE_RE = re.compile(
+    r"listRecentThreads\(\{cursor:e,limit:t\}\)\{return this\.params\.requestClient\.sendRequest\(`thread/list`,"
+    r"\{limit:t,cursor:e,sortKey:this\.recentConversationSortKey,modelProviders:null,archived:!1,sourceKinds:(\w+)\}\)\}"
 )
-SIDEBAR_RECENT_THREADS_REPLACEMENT = (
+SIDEBAR_RECENT_THREADS_REPLACEMENT_TEMPLATE = (
     "listRecentThreads({cursor:e,limit:t}){return this.params.requestClient.sendRequest(`thread/list`,"
-    "{limit:t,cursor:e,sortKey:this.recentConversationSortKey,modelProviders:[],archived:!1,sourceKinds:ke})}"
+    "{limit:t,cursor:e,sortKey:this.recentConversationSortKey,modelProviders:[],archived:!1,sourceKinds:{var}})}"
+)
+SIDEBAR_RECENT_THREADS_STATE_DB_NEEDLE_RE = re.compile(
+    r"listRecentThreads\(\{cursor:e,limit:t,useStateDbOnly:n=!1\}\)\{return "
+    r"this\.params\.requestClient\.sendRequest\(`thread/list`,"
+    r"\{limit:t,cursor:e,sortKey:this\.recentConversationSortKey,modelProviders:null,"
+    r"archived:!1,sourceKinds:(\w+),useStateDbOnly:n\}\)\}"
+)
+SIDEBAR_RECENT_THREADS_STATE_DB_REPLACEMENT_TEMPLATE = (
+    "listRecentThreads({cursor:e,limit:t,useStateDbOnly:n=!1}){return "
+    "this.params.requestClient.sendRequest(`thread/list`,"
+    "{limit:t,cursor:e,sortKey:this.recentConversationSortKey,modelProviders:[],"
+    "archived:!1,sourceKinds:{var},useStateDbOnly:n})}"
 )
 
 
@@ -364,7 +387,6 @@ def patch_codex_app() -> int:
 
     _quit_codex_app()
     if workdir.exists():
-        import shutil
 
         shutil.rmtree(workdir)
     workdir.mkdir(parents=True)
@@ -377,6 +399,9 @@ def patch_codex_app() -> int:
         subprocess.run(["npx", "--yes", "asar", "pack", str(workdir), str(app_asar)], check=True)
         _update_app_asar_integrity(app_asar, info_plist)
         _resign_codex_app()
+    # Clean up extracted workdir to prevent stale files on next run
+    if workdir.exists():
+        shutil.rmtree(workdir)
     return 0
 
 
@@ -439,25 +464,49 @@ def _patch_codex_desktop_bundles(workdir: Path) -> bool | None:
     patches = [
         (
             "model picker allowlist filter",
-            ["model-queries-*.js", "*.js"],
+            ["models-and-reasoning-efforts-*.js", "model-queries-*.js", "*.js"],
+            MODEL_PICKER_NEEDLE_OLD,
+            MODEL_PICKER_REPLACEMENT_OLD,
+            False,  # is_regex
+            True,   # fallback – if this needle is gone, skip silently and try next
+        ),
+        (
+            "model picker allowlist filter (build 26.602+)",
+            ["models-and-reasoning-efforts-*.js", "model-queries-*.js", "*.js"],
             MODEL_PICKER_NEEDLE,
             MODEL_PICKER_REPLACEMENT,
         ),
         (
             "shim-mode sidebar provider filter",
             ["app-server-manager-signals-*.js", "*.js"],
-            SIDEBAR_RECENT_THREADS_NEEDLE,
-            SIDEBAR_RECENT_THREADS_REPLACEMENT,
+            SIDEBAR_RECENT_THREADS_NEEDLE_RE,
+            SIDEBAR_RECENT_THREADS_REPLACEMENT_TEMPLATE,
+            True,  # is_regex
+            True,  # skip if not found; newer builds use state-db shape
+        ),
+        (
+            "shim-mode sidebar provider filter (state-db build)",
+            ["app-server-manager-signals-*.js", "*.js"],
+            SIDEBAR_RECENT_THREADS_STATE_DB_NEEDLE_RE,
+            SIDEBAR_RECENT_THREADS_STATE_DB_REPLACEMENT_TEMPLATE,
+            True,  # is_regex
         ),
     ]
     changed = False
-    for label, globs, needle, replacement in patches:
-        bundle_file = _find_js_bundle(workdir, globs, needle, replacement)
+    for entry in patches:
+        is_regex = len(entry) >= 5 and bool(entry[4])
+        is_fallback = len(entry) == 6 and bool(entry[5])
+        label, globs, needle, replacement = entry[:4]
+        bundle_file = _find_js_bundle_regex(workdir, globs, needle, replacement) if is_regex else _find_js_bundle(workdir, globs, needle, replacement)
         if bundle_file is None:
+            if is_fallback:
+                continue  # old needle gone, try next entry
             print(f"Could not find the expected {label} in Codex Desktop.", file=sys.stderr)
             return None
-        result = _replace_once(bundle_file, needle, replacement)
+        result = _replace_once_regex(bundle_file, needle, replacement) if is_regex else _replace_once(bundle_file, needle, replacement)
         if result is None:
+            if is_fallback:
+                continue
             print(f"Could not patch the expected {label} in Codex Desktop.", file=sys.stderr)
             return None
         if result:
@@ -465,6 +514,8 @@ def _patch_codex_desktop_bundles(workdir: Path) -> bool | None:
             print(f"Patched Codex Desktop {label}.")
         else:
             print(f"Codex Desktop {label} patch is already applied.")
+        if is_fallback and result:
+            break  # old needle matched, skip the new-needle entry
     return changed
 
 
@@ -493,6 +544,54 @@ def _replace_once(path: Path, needle: str, replacement: str) -> bool | None:
     return True
 
 
+def _find_js_bundle_regex(workdir: Path, globs: list[str], pattern: "re.Pattern[str]", replacement_template: str | None = None) -> Path | None:
+    assets_dir = workdir / "webview" / "assets"
+    if not assets_dir.exists():
+        return None
+    candidates: list[Path] = []
+    for glob_pat in globs:
+        candidates.extend(p for p in sorted(assets_dir.glob(glob_pat)) if p not in candidates)
+    # Build a "patched" pattern that matches the replacement (modelProviders:[])
+    patched_pattern = None
+    if replacement_template:
+        import re as _re
+
+        patched_pattern = _re.compile(
+            _re.escape(replacement_template).replace(_re.escape("{var}"), r"\w+")
+        )
+    for path in candidates:
+        text = _read_text_lossy(path)
+        if pattern.search(text):
+            return path
+        if patched_pattern and patched_pattern.search(text):
+            return path
+    return None
+
+
+def _replace_once_regex(path: Path, pattern: "re.Pattern[str]", replacement_template: str) -> bool | None:
+    text = _read_text_lossy(path)
+    # First check if already patched by looking for modelProviders:[] variant
+    import re as _re
+    # Build a pattern that matches the patched version
+    already_patched_re = _re.compile(
+        pattern.pattern.replace("modelProviders:null", r"modelProviders:\[\]")
+        .replace(r"(\w+)", r"\w+")
+    )
+    if already_patched_re.search(text):
+        return False  # already patched
+    m = pattern.search(text)
+    if not m:
+        return None
+    # Count occurrences - must be exactly one
+    matches = list(pattern.finditer(text))
+    if len(matches) != 1:
+        return None
+    var_name = m.group(1)
+    replacement = replacement_template.replace("{var}", var_name)
+    path.write_text(text[:m.start()] + replacement + text[m.end():])
+    return True
+
+
 def _read_text_lossy(path: Path) -> str:
     try:
         return path.read_text()
@@ -501,14 +600,20 @@ def _read_text_lossy(path: Path) -> str:
 
 
 def _resign_codex_app() -> None:
-    # Electron validates app.asar through the bundle signature metadata at
-    # startup. Re-sign after patching so the modified archive does not trip the
-    # asar integrity check.
+    # Electron validates app.asar via ElectronAsarIntegrity in Info.plist,
+    # which _update_app_asar_integrity() already updates. Re-signing ad-hoc
+    # destroys OpenAI's Developer ID signature and causes macOS Gatekeeper
+    # to reject the app (screen flashing, repeated auth prompts). Instead,
+    # just remove the stapled notarization ticket since it no longer matches.
     subprocess.run(
-        ["codesign", "--force", "--deep", "--sign", "-", "/Applications/Codex.app"],
-        check=True,
+        ["xattr", "-cr", "/Applications/Codex.app"],
+        check=False,
     )
-    print("Re-signed Codex.app after patch.")
+    # Remove the CodeDirectory xattr that codesign wrote (if any), so
+    # the original embedded signature in the Mach-O binary stays intact.
+    # The key insight: Electron only checks ElectronAsarIntegrity in Info.plist,
+    # not the code signature. So we only need Info.plist's hash to be correct.
+    print("Cleared extended attributes on Codex.app after patch.")
 
 
 def _foreground_codex_app() -> None:
