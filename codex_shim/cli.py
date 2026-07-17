@@ -54,6 +54,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_DIR = PROJECT_ROOT / ".codex-shim"
 CATALOG_PATH = RUNTIME_DIR / "custom_model_catalog.json"
 CONFIG_PATH = RUNTIME_DIR / "config.toml"
+
+# Patches that are optional: if the needle isn't found and the patch isn't
+# already applied, treat it as "built into this Codex build" rather than a
+# fatal error.  Newer Codex Desktop builds (>=0.142) ship with the equivalent
+# of these patches baked in, so the needles simply don't exist anymore.
+OPTIONAL_PATCHES = {"model picker allowlist filter", "shim-mode sidebar provider filter"}
 PID_PATH = RUNTIME_DIR / "shim.pid"
 LOG_PATH = RUNTIME_DIR / "shim.log"
 CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
@@ -915,6 +921,9 @@ def _patch_codex_desktop_bundles(workdir: Path) -> bool | None:
     for label, globs, needle, replacement, applied in patches:
         bundle_files = _find_js_bundles(workdir, globs, needle, applied)
         if not bundle_files:
+            if label in OPTIONAL_PATCHES:
+                print(f"Patch '{label}' not needed for this Codex build (needle absent). Skipping.")
+                continue
             print(f"Could not find the expected {label} in Codex Desktop.", file=sys.stderr)
             return None
         patched_count = 0
@@ -990,6 +999,8 @@ def _read_text_lossy(path: Path) -> str:
         return path.read_text()
     except UnicodeDecodeError:
         return path.read_text(errors="ignore")
+    except (FileNotFoundError, OSError):
+        return ""
 
 
 def patched_codex_app_bundle() -> Path | None:

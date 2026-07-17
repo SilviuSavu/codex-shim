@@ -775,13 +775,14 @@ def test_desktop_bundle_patch_handles_object_variable_recent_threads(tmp_path):
     assert cli._patch_codex_desktop_bundles(tmp_path) is False
 
 
-def test_desktop_bundle_patch_fails_when_sidebar_needle_is_missing(tmp_path):
+def test_desktop_bundle_patch_skips_optional_sidebar_needle(tmp_path):
     assets = tmp_path / "webview" / "assets"
     assets.mkdir(parents=True)
     (assets / "model-queries-test.js").write_text(_make_picker_bundle())
     (assets / "app-server-manager-signals-test.js").write_text("different build")
 
-    assert cli._patch_codex_desktop_bundles(tmp_path) is None
+    # Sidebar patch is optional; missing needle is skipped, not fatal.
+    assert cli._patch_codex_desktop_bundles(tmp_path) is True
 
 
 def test_patched_codex_app_bundle_prefers_system_install(monkeypatch, tmp_path):
