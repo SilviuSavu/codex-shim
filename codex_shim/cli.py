@@ -1052,16 +1052,40 @@ def _app_asar_is_patched(app_asar: Path) -> bool:
 
 
 def _resign_codex_app(codex_app: Path = SYSTEM_CODEX_APP) -> None:
-    # Electron validates app.asar via ElectronAsarIntegrity in Info.plist,
-    # which _update_app_asar_integrity() already updates. Re-signing ad-hoc
-    # can destroy OpenAI's Developer ID signature and cause macOS Gatekeeper
-    # to reject the app. Instead, clear extended attributes/notarization
-    # metadata for the app bundle we actually patched.
-    subprocess.run(
-        ["xattr", "-cr", str(codex_app)],
+    # Editing Info.plist (the ElectronAsarIntegrity hash that
+    # _update_app_asar_integrity() writes) breaks the code-signature seal
+    # over Info.plist. macOS then refuses to launch with "plist or signature
+    # have been modified". Re-sign ad-hoc and deeply to re-seal the bundle
+    # (incl. nested Electron frameworks), then strip quarantine/provenance
+    # xattrs so Gatekeeper won't reject the now-adhoc signature.
+    sign = subprocess.run(
+        ["codesign", "--force", "--deep", "--sign", "-", str(codex_app)],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    if sign.returncode == 0:
+        print(f"Re-signed {codex_app} (ad-hoc, deep).")
+    else:
+        print(
+            f"codesign --force --deep failed (rc={sign.returncode}):\n"
+            f"{sign.stdout.decode(errors='replace')}",
+            file=sys.stderr,
+        )
+    subprocess.run(["xattr", "-cr", str(codex_app)], check=False)
+    print(f"Cleared extended attributes on {codex_app} after patch.")
+    verify = subprocess.run(
+        ["codesign", "--verify", "--deep", "--strict", str(codex_app)],
         check=False,
     )
-    print(f"Cleared extended attributes on {codex_app} after patch.")
+    if verify.returncode == 0:
+        print(f"Signature verified for {codex_app}.")
+    else:
+        print(
+            f"WARNING: signature verification failed for {codex_app}; "
+            "the app may not launch.",
+            file=sys.stderr,
+        )
 
 
 def _foreground_codex_app() -> None:
